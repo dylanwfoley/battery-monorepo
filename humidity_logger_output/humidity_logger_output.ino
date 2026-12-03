@@ -1,8 +1,15 @@
 /*
   humidity_logger_output.ino
 
-  Reads a DHT11 once per second, averages the valid reads over a 5 s window,
+  Reads a DHT22 every 2 s, averages the valid humidity reads over a 5 s window,
   and holds that average as an analog voltage for a Graphtec GL260 channel.
+
+  Serial Monitor (9600 baud) prints the same lines as Adafruit's DHTtester
+  example, so you can check the Arduino-sensor link the same way:
+    Humidity: 45.20%  Temperature: 22.30°C 72.14°F  Heat index: ...
+    Failed to read from DHT sensor!
+  plus one line per 5 s window showing what is being sent to the logger:
+    >> Logger output: 45.1 %RH = 2.25 V (2/2 reads OK)
 
   Mapping:   0 %RH -> 0 V,  100 %RH -> full scale (5 V on 5 V boards)
   Failure:   0 V if every read in a 5 s window failed
@@ -10,7 +17,8 @@
              (calibrate: set FORCE_TEST_VOLTAGE below and compare readings)
 
   Wiring
-    DHT11 data  -> D2 (with 10k pull-up to 5 V if your module lacks one)
+    DHT22 DATA  -> D2 (with 10k pull-up to 5 V if using the bare 4-pin sensor)
+    DHT22 VCC   -> 5V,  DHT22 GND -> GND  (check the module's silkscreen)
     Output      -> logger channel +
     Arduino GND -> logger channel -
 
@@ -37,11 +45,12 @@
 
 const uint8_t DHT_PIN     = 2;
 const uint8_t PWM_OUT_PIN = 9; // mode 1 only
-#define DHT_TYPE DHT11
+#define DHT_TYPE DHT22         // DHT11 also works: set READ_INTERVAL_MS to 1000
 
-const unsigned long READ_INTERVAL_MS = 1000;  // DHT11 max rate ~1 Hz
+const unsigned long READ_INTERVAL_MS = 2000;  // DHT22 max rate 0.5 Hz
 const unsigned long HOLD_INTERVAL_MS = 5000;  // logged value updates every 5 s
 const float RH_FULL_SCALE = 100.0;            // %RH that maps to full-scale output
+const float OUTPUT_FULL_SCALE_V = 5.0;        // for the serial printout only
 
 // Calibration helper: set to a %RH value (e.g. 20.0, 50.0, 80.0) to output a
 // fixed voltage and check what the logger reads. Set to -1 for normal operation.
@@ -59,9 +68,9 @@ DHT dht(DHT_PIN, DHT_TYPE);
 
 unsigned long lastReadMs = 0;
 unsigned long lastHoldMs = 0;
-float   rhSum   = 0;
-uint8_t rhCount = 0;
-float   heldRH  = NAN;
+float   rhSum    = 0;
+uint8_t rhCount  = 0;   // valid reads in this window
+uint8_t rdCount  = 0;   // total read attempts in this window
 
 // Write a %RH value to the analog output. NAN -> 0 V (failure marker).
 void writeOutput(float rh) {
@@ -75,8 +84,8 @@ void writeOutput(float rh) {
 #endif
 }
 
-// Fan control hook. Called every 1 s with the FRESH read (NAN if it failed),
-// not the 5 s held value. Put your humidity PID / fan relay logic here.
+// Fan control hook. Called on every read with the FRESH humidity (NAN if it
+// failed), not the 5 s held value. Put your humidity PID / fan relay logic here.
 void controlUpdate(float rh) {
   if (isnan(rh)) {
     // Decide what the fan should do when a read fails (e.g. hold last state).
@@ -86,7 +95,8 @@ void controlUpdate(float rh) {
 }
 
 void setup() {
-  Serial.begin(115200);
+  Serial.begin(9600);                 // same baud as Adafruit's DHTtester
+  Serial.println(F("DHT22 humidity logger output"));
   dht.begin();
 
 #if OUTPUT_MODE == 1
@@ -97,47 +107,79 @@ void setup() {
   dac.begin(MCP4725_ADDR);
 #endif
 
-  writeOutput(NAN);                 // 0 V until the first window completes
+  writeOutput(NAN);                   // 0 V until the first window completes
   lastReadMs = lastHoldMs = millis();
-  Serial.println(F("t_ms,rh_read,rh_held"));
 }
 
 void loop() {
-  if (FORCE_TEST_VOLTAGE >= 0) {    // calibration mode
+  if (FORCE_TEST_VOLTAGE >= 0) {      // calibration mode
     writeOutput(FORCE_TEST_VOLTAGE);
     return;
   }
 
   unsigned long now = millis();
 
-  // Every 1 s: read sensor, feed control loop, accumulate for the average
+  // Every read interval: read sensor, print like DHTtester, feed control loop
   if (now - lastReadMs >= READ_INTERVAL_MS) {
     lastReadMs += READ_INTERVAL_MS;
+    rdCount++;
 
-    // force=true: the Adafruit library otherwise returns a cached value for
-    // reads less than 2 s apart, which would double-count in the average.
-    float rh = dht.readHumidity(true);
+    // force=true takes a fresh reading; the two temperature calls then reuse
+    // that same reading, so all three values come from one sensor transaction.
+    float h = dht.readHumidity(true);
+    float t = dht.readTemperature();      // Celsius
+    float f = dht.readTemperature(true);  // Fahrenheit
 
-    if (!isnan(rh)) {
-      rhSum += rh;
+    if (isnan(h) || isnan(t) || isnan(f)) {
+      Serial.println(F("Failed to read from DHT sensor!"));
+    } else {
+      float hif = dht.computeHeatIndex(f, h);
+      float hic = dht.computeHeatIndex(t, h, false);
+
+      Serial.print(F("Humidity: "));
+      Serial.print(h);
+      Serial.print(F("%  Temperature: "));
+      Serial.print(t);
+      Serial.print(F("°C "));
+      Serial.print(f);
+      Serial.print(F("°F  Heat index: "));
+      Serial.print(hic);
+      Serial.print(F("°C "));
+      Serial.print(hif);
+      Serial.println(F("°F"));
+    }
+
+    if (!isnan(h)) {
+      rhSum += h;
       rhCount++;
     }
-    controlUpdate(rh);
-
-    Serial.print(now);            Serial.print(',');
-    if (isnan(rh)) Serial.print(F("fail")); else Serial.print(rh, 0);
-    Serial.print(',');
-    if (isnan(heldRH)) Serial.println(F("fail")); else Serial.println(heldRH, 1);
+    controlUpdate(h);
   }
 
   // Every 5 s: output the window average and start a new window
   if (now - lastHoldMs >= HOLD_INTERVAL_MS) {
     lastHoldMs += HOLD_INTERVAL_MS;
 
-    heldRH = (rhCount > 0) ? rhSum / rhCount : NAN;
+    float heldRH = (rhCount > 0) ? rhSum / rhCount : NAN;
     writeOutput(heldRH);
+
+    Serial.print(F(">> Logger output: "));
+    if (isnan(heldRH)) {
+      Serial.print(F("FAIL = 0.00 V"));
+    } else {
+      Serial.print(heldRH, 1);
+      Serial.print(F(" %RH = "));
+      Serial.print(constrain(heldRH / RH_FULL_SCALE, 0.0, 1.0) * OUTPUT_FULL_SCALE_V, 2);
+      Serial.print(F(" V"));
+    }
+    Serial.print(F(" ("));
+    Serial.print(rhCount);
+    Serial.print('/');
+    Serial.print(rdCount);
+    Serial.println(F(" reads OK)"));
 
     rhSum = 0;
     rhCount = 0;
+    rdCount = 0;
   }
 }
